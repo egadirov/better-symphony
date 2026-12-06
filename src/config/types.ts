@@ -392,6 +392,22 @@ export type AgentErrorClass =
   | "turn_cancelled"
   | "turn_input_required";
 
+/**
+ * Thrown by the Ralph loop when the agent stopped on purpose: a subtask is not
+ * done, but the parent issue now carries one of the workflow's excluded labels
+ * (for example `agent:ralph:blocked`). This is a deliberate stop that needs a
+ * human, not a failure, so it must not be retried.
+ */
+export class RalphLoopStoppedError extends Error {
+  constructor(
+    message: string,
+    public readonly label: string
+  ) {
+    super(message);
+    this.name = "RalphLoopStoppedError";
+  }
+}
+
 export class AgentError extends Error {
   constructor(
     public readonly errorClass: AgentErrorClass,

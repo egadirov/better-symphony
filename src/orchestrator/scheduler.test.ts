@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import type { Issue, ServiceConfig, OrchestratorState, RunAttempt, RunningEntry } from "../config/types.js";
 import {
+  findExcludedLabel,
+  findMissingRequiredLabel,
   selectCandidates,
   sortByDispatchPriority,
   getAvailableSlots,
@@ -412,5 +414,31 @@ describe("calculateBackoffDelay", () => {
 describe("constants", () => {
   test("CONTINUATION_RETRY_DELAY_MS is 1000", () => {
     expect(CONTINUATION_RETRY_DELAY_MS).toBe(1000);
+  });
+});
+
+describe("findExcludedLabel", () => {
+  test("returns the excluded label present on the issue, case-insensitive", () => {
+    expect(findExcludedLabel(["Feature", "Agent:Ralph:Blocked"], ["agent:ralph:done", "agent:ralph:blocked"])).toBe(
+      "agent:ralph:blocked"
+    );
+  });
+
+  test("treats symphony:error as excluded", () => {
+    expect(findExcludedLabel(["symphony:error"], [])).toBe("symphony:error");
+  });
+
+  test("returns null when no excluded label is present", () => {
+    expect(findExcludedLabel(["agent:ralph"], ["agent:ralph:blocked"])).toBeNull();
+  });
+});
+
+describe("findMissingRequiredLabel", () => {
+  test("returns the first missing required label", () => {
+    expect(findMissingRequiredLabel(["feature"], ["agent:ralph"])).toBe("agent:ralph");
+  });
+
+  test("returns null when all required labels are present", () => {
+    expect(findMissingRequiredLabel(["AGENT:RALPH"], ["agent:ralph"])).toBeNull();
   });
 });

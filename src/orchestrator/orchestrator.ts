@@ -14,7 +14,7 @@ import type {
   RunAttempt,
   AgentEvent,
 } from "../config/types.js";
-import { AgentError } from "../config/types.js";
+import { AgentError, RalphLoopStoppedError } from "../config/types.js";
 import {
   loadWorkflow,
   buildServiceConfig,
@@ -811,7 +811,21 @@ export class Orchestrator {
         }
       } else if (isRalphLoop) {
         // Ralph Loop Mode: Run through subtasks externally
-        const allDone = await this.runRalphLoop(issue, workspace.path, runAttempt, abortController, workflow, config);
+        let allDone: boolean;
+        try {
+          allDone = await this.runRalphLoop(issue, workspace.path, runAttempt, abortController, workflow, config);
+        } catch (err) {
+          if (!(err instanceof RalphLoopStoppedError)) throw err;
+          // Deliberate stop (e.g. review blocked): keep the workspace, do not retry.
+          runAttempt.status = "Failed";
+          runAttempt.error = err.message;
+          logger.info(`Ralph loop stopped for ${issue.identifier}: ${err.message}`, {
+            issue_id: issue.id,
+            issue_identifier: issue.identifier,
+            label: err.label,
+          });
+          return;
+        }
 
         runAttempt.status = "Succeeded";
         logger.info(`Worker completed for ${issue.identifier}`, {
@@ -1047,6 +1061,22 @@ export class Orchestrator {
       const freshChild = await this.linearClient!.getIssue(child.identifier);
       const childDone = freshChild && (freshChild.state.type === "completed" || freshChild.state.type === "canceled");
 
+      // Subtask not done: did the agent stop on purpose by putting an excluded
+      // label (e.g. agent:ralph:blocked) on the parent? Then stop without retry.
+      if (!childDone) {
+        const stopLabel = await this.findParentStopLabel(parentIssue.identifier, config);
+        if (stopLabel) {
+          const msg = `Subtask ${child.identifier} stopped: parent has label "${stopLabel}"`;
+          logger.warn(msg, {
+            parent_identifier: parentIssue.identifier,
+            subtask_identifier: child.identifier,
+            label: stopLabel,
+          });
+          await this.updateRalphStatus(parentIssue.id, statusCommentId, parentIssue, todoChildren, i, startedAt, "blocked", msg);
+          throw new RalphLoopStoppedError(msg, stopLabel);
+        }
+      }
+
       if (agentError) {
         if (childDone) {
           // Agent threw (e.g. abort race with reconciliation) but subtask is actually done
@@ -1120,6 +1150,21 @@ export class Orchestrator {
     return allDone;
   }
 
+  /**
+   * The excluded label on the parent issue that means "stop, do not retry",
+   * or null. Linear only (Ralph loop uses the Linear client).
+   */
+  private async findParentStopLabel(identifier: string, config: ServiceConfig): Promise<string | null> {
+    try {
+      const fresh = await this.linearClient!.getIssue(identifier);
+      const labels = fresh?.labels?.nodes?.map((l: { name: string }) => l.name) ?? [];
+      return scheduler.findExcludedLabel(labels, config.tracker.excluded_labels);
+    } catch (err) {
+      logger.warn(`Failed to re-check labels for ${identifier}: ${(err as Error).message}`);
+      return null;
+    }
+  }
+
   // ── Ralph Status Comment ─────────────────────────────────────────
 
   private buildRalphStatusComment(
@@ -1127,7 +1172,7 @@ export class Orchestrator {
     todoChildren: ChildIssue[],
     currentIndex: number,
     startedAt: string,
-    phase: "starting" | "running" | "completed" | "paused" | "error" | "aborted",
+    phase: "starting" | "running" | "completed" | "paused" | "error" | "aborted" | "blocked",
     errorMsg?: string,
   ): string {
     const headerMap = {
@@ -1137,6 +1182,7 @@ export class Orchestrator {
       paused: `paused (completed ${todoChildren.length} subtask${todoChildren.length !== 1 ? "s" : ""} this session)`,
       error: "error encountered",
       aborted: "aborted",
+      blocked: "stopped, needs a human (no retry)",
     };
 
     const lines: string[] = [
@@ -1154,6 +1200,8 @@ export class Orchestrator {
         lines.push(`- [x] ${child.identifier}: ${child.title} _(${formatTime()})_`);
       } else if (i === currentIndex && phase === "running") {
         lines.push(`- [ ] ${child.identifier}: ${child.title} _(in progress...)_`);
+      } else if (i === currentIndex && phase === "blocked") {
+        lines.push(`- [ ] ${child.identifier}: ${child.title} — **blocked**`);
       } else if (i === currentIndex && phase === "error") {
         lines.push(`- [ ] ${child.identifier}: ${child.title} — **failed**`);
       } else {
@@ -1175,7 +1223,7 @@ export class Orchestrator {
     todoChildren: ChildIssue[],
     currentIndex: number,
     startedAt: string,
-    phase: "starting" | "running" | "completed" | "paused" | "error" | "aborted",
+    phase: "starting" | "running" | "completed" | "paused" | "error" | "aborted" | "blocked",
     errorMsg?: string,
   ): Promise<void> {
     if (!this.linearClient && !this.tracker) return;
@@ -1499,6 +1547,20 @@ export class Orchestrator {
         state.releaseClaim(this.orchState, issueId);
         logger.info(`Retry released claim for ${retryEntry.identifier} (no longer active)`);
         return;
+      }
+
+      // Labels may have changed since the failure (e.g. agent:ralph:blocked
+      // added, agent:ralph removed): never retry an issue that is no longer eligible.
+      if (!this.isGitHubTracker()) {
+        const excluded = scheduler.findExcludedLabel(issue.labels, this.config.tracker.excluded_labels);
+        const missing = scheduler.findMissingRequiredLabel(issue.labels, this.config.tracker.required_labels);
+        if (excluded || missing) {
+          state.releaseClaim(this.orchState, issueId);
+          logger.info(
+            `Retry dropped for ${retryEntry.identifier}: ${excluded ? `has label "${excluded}"` : `missing label "${missing}"`}`
+          );
+          return;
+        }
       }
 
       // Check if we have slots

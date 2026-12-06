@@ -147,6 +147,26 @@ function checkEligibility(
 }
 
 /**
+ * The first configured excluded label present on an issue (case-insensitive),
+ * or null. Used when the orchestrator re-checks an issue outside the normal
+ * candidate selection (Ralph loop stop check, retry dispatch).
+ */
+export function findExcludedLabel(labels: string[], excludedLabels: string[]): string | null {
+  const present = new Set(labels.map((l) => l.toLowerCase()));
+  if (present.has("symphony:error")) return "symphony:error";
+  return excludedLabels.find((ex) => present.has(ex.toLowerCase())) ?? null;
+}
+
+/**
+ * The first configured required label missing from an issue (case-insensitive),
+ * or null.
+ */
+export function findMissingRequiredLabel(labels: string[], requiredLabels: string[]): string | null {
+  const present = new Set(labels.map((l) => l.toLowerCase()));
+  return requiredLabels.find((rl) => !present.has(rl.toLowerCase())) ?? null;
+}
+
+/**
  * Sort issues by dispatch priority (in-place)
  * 1. priority ascending (1..4 preferred, null last)
  * 2. created_at oldest first
